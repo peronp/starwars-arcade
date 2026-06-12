@@ -11,6 +11,13 @@ while ($listener.IsListening) {
     $path = $req.Url.LocalPath -replace '/', '\'
     if ($path -eq '\') { $path = '\starwars.html' }
     $file = Join-Path $root $path.TrimStart('\')
+    $resolvedFile = [System.IO.Path]::GetFullPath($file)
+    $resolvedRoot = [System.IO.Path]::GetFullPath($root)
+    if (-not $resolvedFile.StartsWith($resolvedRoot + '\')) {
+        $res.StatusCode = 403
+        $res.OutputStream.Close()
+        continue
+    }
     if (Test-Path $file -PathType Leaf) {
         $bytes = [System.IO.File]::ReadAllBytes($file)
         $ext = [System.IO.Path]::GetExtension($file)
