@@ -1,0 +1,1063 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>STAR WARS</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body { background: #000; display: flex; align-items: center; justify-content: center; height: 100vh; overflow: hidden; }
+  canvas { display: block; cursor: none; border: 1px solid #003300; }
+</style>
+</head>
+<body>
+<canvas id="canvas" width="800" height="600"></canvas>
+<script>
+// === CONSTANTS ===
+const W = 800, H = 600;
+const FOV = 320;
+const COL_GREEN  = '#00ff41';
+const COL_RED    = '#ff2200';
+const COL_YELLOW = '#ffff00';
+const COL_WHITE  = '#ffffff';
+const COL_CYAN   = '#00ffff';
+const COL_DIM    = '#005500';
+const COL_DIMMER = '#002200';
+const TRENCH_HW  = 130;   // half-width
+const TRENCH_HH  = 90;    // half-height
+const PHASE2_LEN = 4000;
+const PHASE3_LEN = 6000;
+
+// === CANVAS SETUP ===
+const canvas = document.getElementById('canvas');
+const ctx = canvas.getContext('2d');
+
+// === MATH UTILS ===
+function project(x, y, z, camX = 0, camY = 0) {
+  const dz = Math.max(z, 1);
+  return {
+    sx: ((x - camX) / dz) * FOV + W / 2,
+    sy: ((y - camY) / dz) * FOV + H / 2,
+    scale: FOV / dz,
+  };
+}
+
+function drawLine(x1, y1, x2, y2, color, lw = 1) {
+  ctx.strokeStyle = color;
+  ctx.lineWidth = lw;
+  ctx.beginPath();
+  ctx.moveTo(x1, y1);
+  ctx.lineTo(x2, y2);
+  ctx.stroke();
+}
+
+function drawPoly(pts, color, lw = 1, close = false) {
+  if (pts.length < 2) return;
+  ctx.strokeStyle = color;
+  ctx.lineWidth = lw;
+  ctx.beginPath();
+  ctx.moveTo(pts[0][0], pts[0][1]);
+  for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i][0], pts[i][1]);
+  if (close) ctx.closePath();
+  ctx.stroke();
+}
+
+function dist2D(x1, y1, x2, y2) {
+  const dx = x1 - x2, dy = y1 - y2;
+  return Math.sqrt(dx * dx + dy * dy);
+}
+
+function lerp(a, b, t) { return a + (b - a) * t; }
+function clamp(v, lo, hi) { return v < lo ? lo : v > hi ? hi : v; }
+function rand(lo, hi) { return lo + Math.random() * (hi - lo); }
+
+// === AUDIO ===
+let audioCtx = null;
+function getAudio() {
+  if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+  return audioCtx;
+}
+function beep(freq, dur, type = 'square', gain = 0.25) {
+  try {
+    const ac = getAudio();
+    const osc = ac.createOscillator();
+    const g = ac.createGain();
+    osc.connect(g); g.connect(ac.destination);
+    osc.type = type; osc.frequency.value = freq;
+    g.gain.setValueAtTime(gain, ac.currentTime);
+    g.gain.exponentialRampToValueAtTime(0.001, ac.currentTime + dur);
+    osc.start(); osc.stop(ac.currentTime + dur + 0.01);
+  } catch (e) {}
+}
+const Audio = {
+  shoot:   () => beep(500, 0.12, 'sawtooth', 0.2),
+  explode: () => { beep(140, 0.5, 'sawtooth', 0.4); beep(90, 0.7, 'square', 0.3); },
+  hit:     () => beep(180, 0.15, 'square', 0.35),
+  lock:    () => beep(900, 0.18, 'sine', 0.2),
+  win:     () => { [880,988,1108,1318].forEach((f,i) => setTimeout(() => beep(f, 0.3, 'sine', 0.3), i*200)); },
+};
+
+// === INPUT ===
+const Input = {
+  mouse: { x: W / 2, y: H / 2 },
+  fire: false,
+  keys: {},
+};
+canvas.addEventListener('mousemove', e => {
+  const r = canvas.getBoundingClientRect();
+  const scaleX = W / r.width, scaleY = H / r.height;
+  Input.mouse.x = (e.clientX - r.left) * scaleX;
+  Input.mouse.y = (e.clientY - r.top) * scaleY;
+});
+canvas.addEventListener('click', () => { Input.fire = true; try { getAudio().resume(); } catch(e){} });
+window.addEventListener('keydown', e => {
+  Input.keys[e.code] = true;
+  if (e.code === 'Space') { e.preventDefault(); Input.fire = true; }
+  try { getAudio().resume(); } catch(e){}
+});
+window.addEventListener('keyup', e => { Input.keys[e.code] = false; });
+
+// === STARFIELD ===
+const stars = Array.from({ length: 220 }, () => ({
+  x: Math.random() * W,
+  y: Math.random() * H,
+  b: 0.3 + Math.random() * 0.7,
+  s: Math.random() < 0.15 ? 2 : 1,
+}));
+function drawStars() {
+  stars.forEach(s => {
+    ctx.fillStyle = `rgba(255,255,255,${s.b})`;
+    ctx.fillRect(s.x, s.y, s.s, s.s);
+  });
+}
+
+// === ENTITY POOL HELPERS ===
+function clearActive(arr) { for (let i = arr.length - 1; i >= 0; i--) if (!arr[i].active) arr.splice(i, 1); }
+
+// === TIE FIGHTER WIREFRAME ===
+function drawTIE(sx, sy, sc, color) {
+  const lw = Math.max(0.5, sc * 1.5);
+  // Center pod
+  const r = 7 * sc;
+  ctx.strokeStyle = color;
+  ctx.lineWidth = lw;
+  ctx.beginPath();
+  ctx.arc(sx, sy, r, 0, Math.PI * 2);
+  ctx.stroke();
+  // Struts
+  const strutLen = 14 * sc;
+  drawLine(sx - r, sy, sx - r - strutLen, sy, color, lw);
+  drawLine(sx + r, sy, sx + r + strutLen, sy, color, lw);
+  // Solar panels (hexagon-ish, simplified as rectangles)
+  const pw = 10 * sc, ph = 20 * sc;
+  const lx = sx - r - strutLen - pw, rx = sx + r + strutLen;
+  // Left panel
+  ctx.strokeRect(lx, sy - ph / 2, pw, ph);
+  // Right panel
+  ctx.strokeRect(rx, sy - ph / 2, pw, ph);
+  // Panel diagonals
+  drawLine(lx, sy - ph/2, lx + pw, sy + ph/2, color, lw * 0.6);
+  drawLine(lx + pw, sy - ph/2, lx, sy + ph/2, color, lw * 0.6);
+  drawLine(rx, sy - ph/2, rx + pw, sy + ph/2, color, lw * 0.6);
+  drawLine(rx + pw, sy - ph/2, rx, sy + ph/2, color, lw * 0.6);
+}
+
+// === EXPLOSION ===
+class Explosion {
+  constructor(x, y, maxR = 40) {
+    this.x = x; this.y = y; this.r = 2; this.maxR = maxR; this.active = true;
+  }
+  update() {
+    this.r += 1.8;
+    if (this.r >= this.maxR) this.active = false;
+  }
+  draw() {
+    const t = this.r / this.maxR;
+    const color = t < 0.4 ? COL_YELLOW : t < 0.7 ? COL_RED : '#440000';
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 2;
+    ctx.globalAlpha = 1 - t;
+    ctx.beginPath();
+    ctx.arc(this.x, this.y, this.r, 0, Math.PI * 2);
+    ctx.stroke();
+    // Spokes
+    for (let i = 0; i < 6; i++) {
+      const a = (i / 6) * Math.PI * 2 + t * 3;
+      const r2 = this.r * 0.6;
+      ctx.beginPath();
+      ctx.moveTo(this.x + Math.cos(a) * r2 * 0.3, this.y + Math.sin(a) * r2 * 0.3);
+      ctx.lineTo(this.x + Math.cos(a) * r2, this.y + Math.sin(a) * r2);
+      ctx.stroke();
+    }
+    ctx.globalAlpha = 1;
+  }
+}
+
+// === TORPEDO ===
+class Torpedo {
+  constructor(wx, wy, wz, vx, vy, vz) {
+    this.x = wx; this.y = wy; this.z = wz;
+    this.vx = vx; this.vy = vy; this.vz = vz;
+    this.active = true;
+    this.camX = 0; this.camY = 0;
+  }
+  update(dt) {
+    this.x += this.vx * dt;
+    this.y += this.vy * dt;
+    this.z += this.vz * dt;
+    if (this.z < 1 || this.z > 2000 || Math.abs(this.x) > 600 || Math.abs(this.y) > 600) this.active = false;
+  }
+  draw() {
+    const p = project(this.x, this.y, this.z, this.camX, this.camY);
+    const p2 = project(this.x - this.vx * 4, this.y - this.vy * 4, this.z - this.vz * 4, this.camX, this.camY);
+    ctx.shadowBlur = 8; ctx.shadowColor = COL_GREEN;
+    drawLine(p.sx, p.sy, p2.sx, p2.sy, COL_GREEN, 2);
+    ctx.shadowBlur = 0;
+    // Bright tip
+    ctx.fillStyle = COL_WHITE;
+    ctx.fillRect(p.sx - 1, p.sy - 1, 3, 3);
+  }
+}
+
+// === ENEMY LASER ===
+class EnemyLaser {
+  constructor(x, y, tx, ty, speed = 7) {
+    this.x = x; this.y = y;
+    const d = dist2D(x, y, tx, ty) || 1;
+    this.vx = (tx - x) / d * speed;
+    this.vy = (ty - y) / d * speed;
+    this.active = true;
+  }
+  update(dt) {
+    this.x += this.vx * dt; this.y += this.vy * dt;
+    if (this.x < -20 || this.x > W + 20 || this.y < -20 || this.y > H + 20) this.active = false;
+  }
+  draw() {
+    drawLine(this.x, this.y, this.x - this.vx * 5, this.y - this.vy * 5, COL_RED, 2);
+  }
+}
+
+// === GAME STATE ===
+const GS = {
+  phase: 0,
+  score: 0,
+  lives: 3,
+  shields: 100,
+  transitioning: false,
+  transTimer: 0,
+  transMsg: '',
+  nextPhase: 0,
+  frameCount: 0,
+
+  takeDamage(amt) {
+    this.shields -= amt;
+    Audio.hit();
+    if (this.shields <= 0) {
+      this.shields = 0;
+      this.lives--;
+      if (this.lives <= 0) { this.phase = 5; this.lives = 0; }
+      else { this.shields = 100; }
+    }
+  },
+
+  startTransition(msg, next) {
+    this.transitioning = true;
+    this.transTimer = 160;
+    this.transMsg = msg;
+    this.nextPhase = next;
+  },
+};
+
+// === HUD ===
+function drawHUD() {
+  ctx.font = '14px monospace';
+  ctx.shadowBlur = 4; ctx.shadowColor = COL_GREEN;
+  ctx.fillStyle = COL_GREEN;
+  ctx.textAlign = 'left';
+  ctx.fillText(`SCORE  ${String(GS.score).padStart(7, '0')}`, 16, 22);
+
+  // Lives (mini TIE icons)
+  for (let i = 0; i < GS.lives; i++) {
+    const tx = W - 24 - i * 22;
+    const ty = 14;
+    const sc = 0.28;
+    ctx.strokeStyle = COL_WHITE;
+    ctx.lineWidth = 0.8;
+    ctx.beginPath(); ctx.arc(tx, ty, 4 * sc * 10, 0, Math.PI * 2); ctx.stroke();
+    drawLine(tx - 4 * sc * 10, ty, tx - 4 * sc * 10 - 6 * sc * 10, ty, COL_WHITE, 0.8);
+    drawLine(tx + 4 * sc * 10, ty, tx + 4 * sc * 10 + 6 * sc * 10, ty, COL_WHITE, 0.8);
+  }
+
+  // Shields bar
+  const bw = 160, bh = 10;
+  const bx = 16, by = H - 28;
+  ctx.fillStyle = COL_GREEN; ctx.fillText('SHIELDS', bx, by - 4);
+  ctx.strokeStyle = COL_GREEN; ctx.lineWidth = 1;
+  ctx.strokeRect(bx, by, bw, bh);
+  const pct = GS.shields / 100;
+  ctx.fillStyle = pct > 0.5 ? COL_GREEN : pct > 0.25 ? COL_YELLOW : COL_RED;
+  ctx.fillRect(bx + 1, by + 1, (bw - 2) * pct, bh - 2);
+
+  // Phase label
+  const labels = ['', 'SECTOR I', 'SECTOR II', 'TRENCH RUN', '', ''];
+  ctx.textAlign = 'center';
+  ctx.fillStyle = COL_YELLOW;
+  ctx.font = '13px monospace';
+  ctx.fillText(labels[GS.phase] || '', W / 2, 22);
+  ctx.textAlign = 'left';
+  ctx.shadowBlur = 0;
+}
+
+function drawReticle(x, y, locked = false) {
+  const color = locked ? COL_RED : COL_GREEN;
+  const r = 18, arm = 9, gap = 5;
+  ctx.shadowBlur = 10; ctx.shadowColor = color;
+  ctx.strokeStyle = color; ctx.lineWidth = 1.5;
+  // Four corner brackets
+  const corners = [[-1, -1], [1, -1], [1, 1], [-1, 1]];
+  corners.forEach(([sx, sy]) => {
+    ctx.beginPath();
+    ctx.moveTo(x + sx * r, y + sy * (r - gap));
+    ctx.lineTo(x + sx * r, y + sy * r);
+    ctx.lineTo(x + sx * (r - gap), y + sy * r);
+    ctx.stroke();
+  });
+  // Center dot
+  ctx.fillStyle = color;
+  ctx.fillRect(x - 1, y - 1, 3, 3);
+  ctx.shadowBlur = 0;
+}
+
+// ==========================================
+// === PHASE 1: SPACE DOGFIGHT ==============
+// ==========================================
+const Phase1 = (() => {
+  let enemies = [], torpedoes = [], lasers = [], explosions = [];
+  let killed = 0, totalToKill = 15, spawnTimer = 0, active = false;
+
+  class TIE {
+    constructor() {
+      const angle = Math.random() * Math.PI * 2;
+      const r = rand(180, 350);
+      this.x = Math.cos(angle) * r;
+      this.y = Math.sin(angle) * r;
+      this.z = rand(900, 1400);
+      this.vz = rand(2.5, 4);
+      this.active = true;
+      this.hp = 1;
+      this.fireTimer = rand(60, 200);
+    }
+    update(dt) {
+      // Drift toward center
+      this.x *= (1 - 0.005 * dt);
+      this.y *= (1 - 0.005 * dt);
+      this.z -= this.vz * dt;
+      if (this.z < 30) { this.active = false; GS.takeDamage(10); return; }
+      this.fireTimer -= dt;
+      if (this.fireTimer <= 0) {
+        this.fireTimer = rand(80, 180);
+        const p = project(this.x, this.y, this.z);
+        lasers.push(new EnemyLaser(p.sx, p.sy, Input.mouse.x, Input.mouse.y));
+      }
+    }
+    draw() {
+      const p = project(this.x, this.y, this.z);
+      if (p.sx < -100 || p.sx > W + 100 || p.sy < -100 || p.sy > H + 100) return;
+      drawTIE(p.sx, p.sy, p.scale * 0.9, COL_WHITE);
+    }
+  }
+
+  return {
+    init() {
+      enemies = []; torpedoes = []; lasers = []; explosions = [];
+      killed = 0; spawnTimer = 0; active = true;
+      for (let i = 0; i < 3; i++) enemies.push(new TIE());
+    },
+
+    update(dt) {
+      // Spawning
+      spawnTimer -= dt;
+      if (spawnTimer <= 0 && killed + enemies.length < totalToKill) {
+        enemies.push(new TIE());
+        spawnTimer = rand(60, 140);
+      }
+
+      // Fire
+      if (Input.fire) {
+        const wx = (Input.mouse.x - W/2) / FOV * 120;
+        const wy = (Input.mouse.y - H/2) / FOV * 120;
+        torpedoes.push(new Torpedo(wx, wy, 120, 0, 0, -32));
+        Audio.shoot();
+      }
+
+      enemies.forEach(e => e.update(dt));
+      torpedoes.forEach(t => { t.camX = 0; t.camY = 0; t.update(dt); });
+      lasers.forEach(l => l.update(dt));
+      explosions.forEach(e => e.update());
+
+      // Torpedo vs TIE collision
+      torpedoes.forEach(t => {
+        if (!t.active) return;
+        const tp = project(t.x, t.y, t.z);
+        enemies.forEach(e => {
+          if (!e.active) return;
+          const ep = project(e.x, e.y, e.z);
+          if (dist2D(tp.sx, tp.sy, ep.sx, ep.sy) < 22 * ep.scale) {
+            t.active = false; e.active = false;
+            explosions.push(new Explosion(ep.sx, ep.sy, 35 * ep.scale));
+            GS.score += 150; killed++; Audio.explode();
+          }
+        });
+      });
+
+      // Enemy laser vs player
+      lasers.forEach(l => {
+        if (!l.active) return;
+        if (dist2D(l.x, l.y, Input.mouse.x, Input.mouse.y) < 20) {
+          l.active = false; GS.takeDamage(12);
+        }
+      });
+
+      clearActive(enemies); clearActive(torpedoes); clearActive(lasers); clearActive(explosions);
+
+      if (killed >= totalToKill && enemies.length === 0) {
+        active = false;
+        GS.startTransition('APPROACHING DEATH STAR', 2);
+      }
+    },
+
+    draw() {
+      ctx.fillStyle = '#000'; ctx.fillRect(0, 0, W, H);
+      drawStars();
+      // Sort by z desc
+      [...enemies].sort((a,b) => b.z - a.z).forEach(e => e.draw());
+      torpedoes.forEach(t => t.draw());
+      lasers.forEach(l => l.draw());
+      explosions.forEach(e => e.draw());
+      drawReticle(Input.mouse.x, Input.mouse.y);
+      drawHUD();
+    },
+  };
+})();
+
+// ==========================================
+// === PHASE 2: DEATH STAR SURFACE ==========
+// ==========================================
+const Phase2 = (() => {
+  let cameraZ = 0, torpedoes = [], lasers = [], explosions = [], towers = [];
+
+  const SURFACE_Y = 160;
+  const GRID_TILE = 120;
+  const HORIZON_Y = H * 0.45;
+
+  class Tower {
+    constructor(col, z) {
+      this.col = col;
+      this.wx = col * 160;
+      this.wz = z;
+      this.active = true;
+      this.fireTimer = rand(80, 220);
+      this.hp = 2;
+    }
+    update(dt, cam) {
+      const rz = this.wz - cam;
+      if (rz < -10) { this.active = false; return; }
+      this.fireTimer -= dt;
+      if (this.fireTimer <= 0 && rz < 400 && rz > 60) {
+        this.fireTimer = rand(100, 200);
+        const p = project(this.wx, SURFACE_Y - 50, rz);
+        if (p.sx > 0 && p.sx < W) {
+          lasers.push(new EnemyLaser(p.sx, p.sy, Input.mouse.x, Input.mouse.y, 8));
+        }
+      }
+    }
+    draw(cam) {
+      const rz = this.wz - cam;
+      if (rz < 10 || rz > 1200) return;
+      const base = project(this.wx, SURFACE_Y, rz);
+      const top  = project(this.wx, SURFACE_Y - 60, rz);
+      const sc = base.scale;
+      const hw = 14 * sc, hh = 12 * sc;
+      const color = COL_GREEN;
+      // Tower body
+      ctx.strokeStyle = color; ctx.lineWidth = Math.max(0.5, sc * 2);
+      ctx.strokeRect(base.sx - hw, top.sy, hw * 2, base.sy - top.sy);
+      // Gun barrel
+      drawLine(base.sx, top.sy, base.sx, top.sy - 20 * sc, COL_RED, Math.max(0.5, sc * 1.5));
+      drawLine(base.sx, top.sy - 20 * sc, base.sx + 14 * sc, top.sy - 10 * sc, COL_RED, Math.max(0.5, sc));
+    }
+  }
+
+  function drawSurface(cam) {
+    // Draw sky gradient
+    const grad = ctx.createLinearGradient(0, 0, 0, HORIZON_Y);
+    grad.addColorStop(0, '#000');
+    grad.addColorStop(1, '#001400');
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, W, HORIZON_Y);
+
+    // Draw ground
+    ctx.fillStyle = '#001100';
+    ctx.fillRect(0, HORIZON_Y, W, H - HORIZON_Y);
+
+    // Perspective grid lines going to horizon
+    const COLS = 7;
+    const vp = { x: W / 2, y: HORIZON_Y };
+
+    // Vertical perspective lines
+    for (let c = -COLS; c <= COLS; c++) {
+      const bx = W / 2 + c * 100;
+      const by = H + 40;
+      ctx.strokeStyle = (c % 3 === 0) ? COL_DIM : COL_DIMMER;
+      ctx.lineWidth = (c % 3 === 0) ? 1 : 0.5;
+      ctx.beginPath(); ctx.moveTo(vp.x, vp.y); ctx.lineTo(bx, by); ctx.stroke();
+    }
+
+    // Horizontal grid lines (scroll with camera)
+    for (let i = 0; i < 14; i++) {
+      const z = (i + 1) * GRID_TILE - (cam % GRID_TILE);
+      if (z < 5) continue;
+      const p = project(0, SURFACE_Y, z);
+      if (p.sy < HORIZON_Y || p.sy > H + 10) continue;
+      const bright = i % 3 === 0;
+      ctx.strokeStyle = bright ? COL_DIM : COL_DIMMER;
+      ctx.lineWidth = bright ? 0.8 : 0.4;
+      ctx.beginPath(); ctx.moveTo(0, p.sy); ctx.lineTo(W, p.sy); ctx.stroke();
+    }
+
+    // Horizon line
+    drawLine(0, HORIZON_Y, W, HORIZON_Y, '#004400', 1);
+  }
+
+  return {
+    init() {
+      cameraZ = 0; torpedoes = []; lasers = []; explosions = [];
+      towers = [];
+      for (let row = 0; row < 28; row++) {
+        const cols = [-2, -1, 0, 1, 2].filter(() => Math.random() > 0.35);
+        cols.forEach(c => towers.push(new Tower(c, 400 + row * 140)));
+      }
+    },
+
+    update(dt) {
+      cameraZ += 3.5 * dt;
+
+      if (Input.fire) {
+        // Fire in screen space toward a 3D point ahead
+        const wx = (Input.mouse.x - W/2) / FOV * 80;
+        torpedoes.push(new Torpedo(wx, SURFACE_Y - 30, cameraZ + 100, 0, 0, 30));
+        Audio.shoot();
+      }
+
+      towers.forEach(t => t.update(dt, cameraZ));
+      torpedoes.forEach(t => { t.camX = 0; t.camY = 0; t.update(dt); });
+      lasers.forEach(l => l.update(dt));
+      explosions.forEach(e => e.update());
+
+      // Torpedo vs tower (screen-space)
+      torpedoes.forEach(tp => {
+        if (!tp.active) return;
+        const tpp = project(tp.x, tp.y, tp.z - cameraZ);
+        towers.forEach(t => {
+          if (!t.active) return;
+          const rz = t.wz - cameraZ;
+          if (rz < 5) return;
+          const ep = project(t.wx, SURFACE_Y - 30, rz);
+          if (dist2D(tpp.sx, tpp.sy, ep.sx, ep.sy) < 28 * ep.scale) {
+            tp.active = false;
+            t.hp--;
+            if (t.hp <= 0) {
+              t.active = false;
+              explosions.push(new Explosion(ep.sx, ep.sy, 40));
+              GS.score += 200; Audio.explode();
+            } else { Audio.hit(); }
+          }
+        });
+      });
+
+      // Enemy laser vs player
+      lasers.forEach(l => {
+        if (!l.active) return;
+        if (dist2D(l.x, l.y, Input.mouse.x, Input.mouse.y) < 22) {
+          l.active = false; GS.takeDamage(10);
+        }
+      });
+
+      clearActive(towers); clearActive(torpedoes); clearActive(lasers); clearActive(explosions);
+
+      if (cameraZ >= PHASE2_LEN) {
+        GS.startTransition('ENTERING THE TRENCH', 3);
+      }
+    },
+
+    draw() {
+      ctx.fillStyle = '#000'; ctx.fillRect(0, 0, W, H);
+      drawStars();
+      drawSurface(cameraZ);
+      towers.forEach(t => t.draw(cameraZ));
+      torpedoes.forEach(t => {
+        const rz = t.z - cameraZ;
+        const saved = { x: t.x, y: t.y, z: t.z };
+        t.z = rz < 1 ? 1 : rz;
+        t.draw();
+        t.x = saved.x; t.y = saved.y; t.z = saved.z;
+      });
+      lasers.forEach(l => l.draw());
+      explosions.forEach(e => e.draw());
+      drawReticle(Input.mouse.x, Input.mouse.y);
+      drawHUD();
+
+      // Progress bar
+      const pct = cameraZ / PHASE2_LEN;
+      ctx.fillStyle = '#001100'; ctx.fillRect(W/2 - 100, H - 22, 200, 8);
+      ctx.fillStyle = COL_GREEN; ctx.fillRect(W/2 - 100, H - 22, 200 * pct, 8);
+      ctx.strokeStyle = COL_GREEN; ctx.lineWidth = 1; ctx.strokeRect(W/2 - 100, H - 22, 200, 8);
+      ctx.font = '10px monospace'; ctx.fillStyle = COL_GREEN; ctx.textAlign = 'center';
+      ctx.fillText('DISTANCE TO TRENCH', W/2, H - 26);
+      ctx.textAlign = 'left';
+    },
+  };
+})();
+
+// ==========================================
+// === PHASE 3: TRENCH RUN ==================
+// ==========================================
+const Phase3 = (() => {
+  let cameraZ = 0, playerX = 0, playerY = 0;
+  let torpedoes = [], lasers = [], explosions = [];
+  let obstacles = [], turrets = [];
+  let exhaustHit = false, winTimer = 0;
+  const EXHAUST_Z = PHASE3_LEN - 600;
+  const SCROLL_SPEED = 5;
+
+  class Obstacle {
+    constructor(side, wz) {
+      this.side = side; // -1 left, 1 right
+      this.wz = wz;
+      this.active = true;
+      this.w = rand(40, 70);
+      this.h = TRENCH_HH * 2;
+    }
+    draw(cam, cx) {
+      const rz = this.wz - cam;
+      if (rz < 10 || rz > 1400) return;
+      const wallX = this.side * TRENCH_HW;
+      const x1 = wallX - (this.side > 0 ? this.w : 0);
+      const x2 = wallX + (this.side > 0 ? 0 : this.w);
+      const corners = [
+        project(x1, -TRENCH_HH, rz, cx),
+        project(x2, -TRENCH_HH, rz, cx),
+        project(x2,  TRENCH_HH, rz, cx),
+        project(x1,  TRENCH_HH, rz, cx),
+      ];
+      ctx.strokeStyle = COL_CYAN; ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.moveTo(corners[0].sx, corners[0].sy);
+      corners.forEach(c => ctx.lineTo(c.sx, c.sy));
+      ctx.closePath(); ctx.stroke();
+      // Fill with dark color
+      ctx.fillStyle = 'rgba(0, 80, 80, 0.4)';
+      ctx.fill();
+    }
+  }
+
+  class Turret {
+    constructor(side, wz) {
+      this.side = side; // -1 left wall, 0 floor, 1 right wall
+      this.wz = wz;
+      this.active = true;
+      this.fireTimer = rand(90, 200);
+      this.wy = side === 0 ? TRENCH_HH : (side > 0 ? 0 : 0);
+      this.wx = side === 0 ? rand(-60, 60) : this.side * TRENCH_HW;
+    }
+    update(dt, cam, cx) {
+      const rz = this.wz - cam;
+      if (rz < 5) { this.active = false; return; }
+      if (rz > 500) return;
+      this.fireTimer -= dt;
+      if (this.fireTimer <= 0) {
+        this.fireTimer = rand(80, 160);
+        const p = project(this.wx, this.wy, rz, cx);
+        if (p.sx > -20 && p.sx < W + 20) {
+          lasers.push(new EnemyLaser(p.sx, p.sy, Input.mouse.x, Input.mouse.y, 9));
+        }
+      }
+    }
+    draw(cam, cx) {
+      const rz = this.wz - cam;
+      if (rz < 10 || rz > 800) return;
+      const p = project(this.wx, this.wy, rz, cx);
+      const sc = p.scale;
+      const r = 10 * sc;
+      ctx.strokeStyle = COL_RED; ctx.lineWidth = Math.max(0.5, sc * 1.5);
+      ctx.beginPath(); ctx.arc(p.sx, p.sy, r, 0, Math.PI * 2); ctx.stroke();
+      // Barrel pointing toward player
+      const dx = Input.mouse.x - p.sx, dy = Input.mouse.y - p.sy;
+      const ld = Math.sqrt(dx*dx+dy*dy)||1;
+      drawLine(p.sx, p.sy, p.sx + dx/ld*r*2, p.sy + dy/ld*r*2, COL_RED, Math.max(0.5, sc));
+    }
+  }
+
+  function drawTrench(cam, cx) {
+    const SEGS = 24;
+    const Z_NEAR = 40, Z_FAR = 1300;
+    let prev = null;
+
+    for (let i = 0; i <= SEGS; i++) {
+      const t = i / SEGS;
+      // Stagger z segments with camera offset for scrolling
+      const z = Z_NEAR + t * (Z_FAR - Z_NEAR);
+      const actualZ = z;
+
+      const tl = project(-TRENCH_HW, -TRENCH_HH, actualZ, cx);
+      const tr = project( TRENCH_HW, -TRENCH_HH, actualZ, cx);
+      const br = project( TRENCH_HW,  TRENCH_HH, actualZ, cx);
+      const bl = project(-TRENCH_HW,  TRENCH_HH, actualZ, cx);
+
+      // Panel lines on cross-sections (structural detail)
+      const zWorld = actualZ + (cam % 160);
+      const isPanel = (zWorld % 160) < 8;
+      const lineColor = isPanel ? COL_GREEN : COL_DIMMER;
+      const lw = isPanel ? 1 : 0.4;
+
+      // Horizontal cross-section lines
+      drawLine(tl.sx, tl.sy, tr.sx, tr.sy, lineColor, lw);  // ceiling
+      drawLine(bl.sx, bl.sy, br.sx, br.sy, lineColor, lw);  // floor
+      drawLine(tl.sx, tl.sy, bl.sx, bl.sy, lineColor, lw);  // left wall
+      drawLine(tr.sx, tr.sy, br.sx, br.sy, lineColor, lw);  // right wall
+
+      if (prev) {
+        // Connect this cross-section to the previous one — wall lines
+        drawLine(prev.tl.sx, prev.tl.sy, tl.sx, tl.sy, COL_DIM, 0.6);   // ceiling-left
+        drawLine(prev.tr.sx, prev.tr.sy, tr.sx, tr.sy, COL_DIM, 0.6);   // ceiling-right
+        drawLine(prev.bl.sx, prev.bl.sy, bl.sx, bl.sy, COL_GREEN, 0.8); // floor-left
+        drawLine(prev.br.sx, prev.br.sy, br.sx, br.sy, COL_GREEN, 0.8); // floor-right
+        drawLine(prev.tl.sx, prev.tl.sy, tl.sx, tl.sy, COL_DIM, 0.6);
+        drawLine(prev.tr.sx, prev.tr.sy, tr.sx, tr.sy, COL_DIM, 0.6);
+      }
+      prev = { tl, tr, br, bl };
+    }
+  }
+
+  function drawExhaustPort(cam, cx) {
+    const rz = EXHAUST_Z - cam;
+    if (rz < 10 || rz > 1200) return;
+    const corners = [
+      project(-30, TRENCH_HH, rz, cx),
+      project( 30, TRENCH_HH, rz, cx),
+      project( 30, TRENCH_HH, rz - 30, cx),
+      project(-30, TRENCH_HH, rz - 30, cx),
+    ];
+    ctx.beginPath();
+    ctx.moveTo(corners[0].sx, corners[0].sy);
+    corners.forEach(c => ctx.lineTo(c.sx, c.sy));
+    ctx.closePath();
+    ctx.fillStyle = 'rgba(0, 80, 0, 0.5)'; ctx.fill();
+    ctx.strokeStyle = COL_YELLOW; ctx.lineWidth = 2;
+    ctx.shadowBlur = 12; ctx.shadowColor = COL_YELLOW;
+    ctx.stroke(); ctx.shadowBlur = 0;
+    // Label
+    if (rz < 300) {
+      const center = corners[0];
+      ctx.font = '10px monospace'; ctx.fillStyle = COL_YELLOW;
+      ctx.textAlign = 'center';
+      ctx.fillText('EXHAUST PORT', (corners[0].sx + corners[1].sx) / 2, corners[0].sy - 6);
+      ctx.textAlign = 'left';
+    }
+  }
+
+  return {
+    init() {
+      cameraZ = 0; playerX = 0; playerY = 0;
+      torpedoes = []; lasers = []; explosions = [];
+      exhaustHit = false; winTimer = 0;
+
+      // Pre-generate obstacles
+      obstacles = [];
+      for (let z = 500; z < PHASE3_LEN - 700; z += 280) {
+        if (Math.random() > 0.4) {
+          obstacles.push(new Obstacle(Math.random() < 0.5 ? -1 : 1, z + rand(-50, 50)));
+        }
+      }
+
+      // Pre-generate turrets
+      turrets = [];
+      for (let z = 400; z < PHASE3_LEN - 600; z += 350) {
+        if (Math.random() > 0.3) {
+          const sides = [0, -1, 1];
+          turrets.push(new Turret(sides[Math.floor(Math.random() * sides.length)], z + rand(-60, 60)));
+        }
+      }
+    },
+
+    update(dt) {
+      const speed = SCROLL_SPEED + (cameraZ / PHASE3_LEN) * 3;
+      cameraZ += speed * dt;
+
+      // Player position from mouse
+      playerX = lerp(playerX, (Input.mouse.x / W - 0.5) * TRENCH_HW * 1.6, 0.12);
+      playerY = lerp(playerY, (Input.mouse.y / H - 0.5) * TRENCH_HH * 1.4, 0.12);
+      playerX = clamp(playerX, -TRENCH_HW + 20, TRENCH_HW - 20);
+      playerY = clamp(playerY, -TRENCH_HH + 15, TRENCH_HH - 15);
+
+      // Wall collision
+      if (Math.abs(playerX) > TRENCH_HW - 12) {
+        GS.takeDamage(8);
+        playerX = clamp(playerX, -(TRENCH_HW - 14), TRENCH_HW - 14);
+      }
+
+      if (Input.fire && !exhaustHit) {
+        torpedoes.push(new Torpedo(playerX, playerY, 60, 0, 0, -36));
+        Audio.shoot();
+      }
+
+      turrets.forEach(t => t.update(dt, cameraZ, playerX));
+      torpedoes.forEach(t => { t.camX = playerX; t.camY = playerY; t.update(dt); });
+      lasers.forEach(l => l.update(dt));
+      explosions.forEach(e => e.update());
+
+      // Torpedo vs exhaust port
+      if (!exhaustHit) {
+        torpedoes.forEach(tp => {
+          if (!tp.active) return;
+          const rz = EXHAUST_Z - cameraZ;
+          if (Math.abs(tp.z) < 30 && Math.abs(tp.x) < 40 && rz < 80 && rz > -20) {
+            tp.active = false; exhaustHit = true; winTimer = 200;
+            explosions.push(new Explosion(W/2, H*0.7, 80));
+            Audio.win(); GS.score += 5000;
+          }
+        });
+      }
+
+      // Torpedo vs turret
+      torpedoes.forEach(tp => {
+        if (!tp.active) return;
+        turrets.forEach(t => {
+          if (!t.active) return;
+          const rz = t.wz - cameraZ;
+          if (rz < 5) return;
+          const ep = project(t.wx, t.wy, rz, playerX);
+          const tpp = project(tp.x, tp.y, tp.z, playerX);
+          if (dist2D(tpp.sx, tpp.sy, ep.sx, ep.sy) < 20 * ep.scale) {
+            tp.active = false; t.active = false;
+            explosions.push(new Explosion(ep.sx, ep.sy, 30));
+            GS.score += 300; Audio.explode();
+          }
+        });
+      });
+
+      // Enemy laser vs player
+      lasers.forEach(l => {
+        if (!l.active) return;
+        if (dist2D(l.x, l.y, Input.mouse.x, Input.mouse.y) < 22) {
+          l.active = false; GS.takeDamage(15);
+        }
+      });
+
+      clearActive(turrets); clearActive(torpedoes); clearActive(lasers); clearActive(explosions);
+
+      if (exhaustHit) {
+        winTimer -= dt;
+        if (winTimer <= 0) GS.phase = 4;
+      }
+    },
+
+    draw() {
+      ctx.fillStyle = '#000'; ctx.fillRect(0, 0, W, H);
+      drawTrench(cameraZ, playerX);
+      drawExhaustPort(cameraZ, playerX);
+
+      // Draw obstacles
+      obstacles.forEach(o => o.draw(cameraZ, playerX));
+
+      // Draw turrets
+      turrets.forEach(t => t.draw(cameraZ, playerX));
+
+      torpedoes.forEach(t => t.draw());
+      lasers.forEach(l => l.draw());
+      explosions.forEach(e => e.draw());
+
+      drawReticle(Input.mouse.x, Input.mouse.y, exhaustHit);
+      drawHUD();
+
+      // Trench progress
+      const pct = clamp(cameraZ / PHASE3_LEN, 0, 1);
+      ctx.fillStyle = '#001100'; ctx.fillRect(W/2 - 100, H - 22, 200, 8);
+      ctx.fillStyle = pct > 0.85 ? COL_YELLOW : COL_GREEN;
+      ctx.fillRect(W/2 - 100, H - 22, 200 * pct, 8);
+      ctx.strokeStyle = COL_GREEN; ctx.lineWidth = 1; ctx.strokeRect(W/2 - 100, H - 22, 200, 8);
+      ctx.font = '10px monospace'; ctx.fillStyle = COL_GREEN; ctx.textAlign = 'center';
+      ctx.fillText('TRENCH PROGRESS', W/2, H - 26);
+      ctx.textAlign = 'left';
+
+      // "USE THE FORCE" hint near end
+      if (pct > 0.8 && !exhaustHit) {
+        ctx.font = '18px monospace';
+        ctx.fillStyle = COL_YELLOW;
+        ctx.shadowBlur = 12; ctx.shadowColor = COL_YELLOW;
+        ctx.textAlign = 'center';
+        ctx.fillText('USE THE FORCE!', W/2, H/2 - 80);
+        ctx.shadowBlur = 0; ctx.textAlign = 'left';
+      }
+    },
+  };
+})();
+
+// === TITLE / OVERLAY SCREENS ===
+let titleStarTimer = 0;
+
+function drawTitle() {
+  ctx.fillStyle = '#000'; ctx.fillRect(0, 0, W, H);
+  drawStars();
+
+  // Title
+  ctx.textAlign = 'center';
+  ctx.font = 'bold 72px monospace';
+  ctx.shadowBlur = 30; ctx.shadowColor = COL_YELLOW;
+  ctx.fillStyle = COL_YELLOW;
+  ctx.fillText('STAR', W/2, 180);
+  ctx.fillText('WARS', W/2, 258);
+  ctx.shadowBlur = 0;
+
+  // Subtitle
+  ctx.font = '16px monospace'; ctx.fillStyle = COL_GREEN;
+  ctx.shadowBlur = 8; ctx.shadowColor = COL_GREEN;
+  ctx.fillText('TRENCH RUN', W/2, 300);
+  ctx.shadowBlur = 0;
+
+  // Instructions
+  ctx.font = '13px monospace'; ctx.fillStyle = COL_WHITE;
+  ctx.fillText('MOVE MOUSE TO AIM', W/2, 360);
+  ctx.fillText('CLICK OR SPACE TO FIRE', W/2, 385);
+
+  // Blink start text
+  if (Math.floor(GS.frameCount / 35) % 2 === 0) {
+    ctx.font = '18px monospace'; ctx.fillStyle = COL_GREEN;
+    ctx.shadowBlur = 10; ctx.shadowColor = COL_GREEN;
+    ctx.fillText('PRESS SPACE OR CLICK TO START', W/2, 460);
+    ctx.shadowBlur = 0;
+  }
+
+  // Credits
+  ctx.font = '11px monospace'; ctx.fillStyle = '#004400';
+  ctx.fillText('INSPIRED BY ATARI 1983', W/2, 560);
+
+  ctx.textAlign = 'left';
+}
+
+function drawTransition() {
+  ctx.fillStyle = 'rgba(0,0,0,0.85)'; ctx.fillRect(0, 0, W, H);
+  drawStars();
+  ctx.textAlign = 'center';
+  const blink = Math.floor(GS.frameCount / 15) % 2;
+  ctx.font = 'bold 28px monospace';
+  ctx.shadowBlur = 20; ctx.shadowColor = COL_GREEN;
+  ctx.fillStyle = blink ? COL_GREEN : '#009922';
+  ctx.fillText(GS.transMsg, W/2, H/2);
+  ctx.shadowBlur = 0;
+  ctx.font = '14px monospace'; ctx.fillStyle = COL_WHITE;
+  const dots = '.'.repeat((Math.floor(GS.frameCount / 20) % 4));
+  ctx.fillText('STAND BY' + dots, W/2, H/2 + 40);
+  ctx.textAlign = 'left';
+}
+
+function drawWin() {
+  ctx.fillStyle = '#000'; ctx.fillRect(0, 0, W, H);
+  drawStars();
+  ctx.textAlign = 'center';
+  ctx.font = 'bold 36px monospace';
+  ctx.shadowBlur = 25; ctx.shadowColor = COL_YELLOW;
+  ctx.fillStyle = COL_YELLOW;
+  ctx.fillText("YOU'VE DESTROYED", W/2, 180);
+  ctx.fillText('THE DEATH STAR!', W/2, 224);
+  ctx.shadowBlur = 0;
+  ctx.font = '22px monospace'; ctx.fillStyle = COL_GREEN;
+  ctx.fillText(`FINAL SCORE: ${String(GS.score).padStart(7,'0')}`, W/2, 300);
+  ctx.font = '14px monospace'; ctx.fillStyle = COL_WHITE;
+  ctx.fillText('MAY THE FORCE BE WITH YOU', W/2, 360);
+  if (Math.floor(GS.frameCount / 35) % 2 === 0) {
+    ctx.font = '16px monospace'; ctx.fillStyle = COL_GREEN;
+    ctx.fillText('PRESS SPACE OR CLICK TO PLAY AGAIN', W/2, 440);
+  }
+  ctx.textAlign = 'left';
+}
+
+function drawGameOver() {
+  ctx.fillStyle = '#000'; ctx.fillRect(0, 0, W, H);
+  drawStars();
+  ctx.textAlign = 'center';
+  ctx.font = 'bold 52px monospace';
+  ctx.shadowBlur = 25; ctx.shadowColor = COL_RED;
+  ctx.fillStyle = COL_RED;
+  ctx.fillText('GAME OVER', W/2, 230);
+  ctx.shadowBlur = 0;
+  ctx.font = '20px monospace'; ctx.fillStyle = COL_GREEN;
+  ctx.fillText(`SCORE: ${String(GS.score).padStart(7,'0')}`, W/2, 308);
+  if (Math.floor(GS.frameCount / 35) % 2 === 0) {
+    ctx.font = '16px monospace'; ctx.fillStyle = COL_WHITE;
+    ctx.fillText('PRESS SPACE OR CLICK TO TRY AGAIN', W/2, 400);
+  }
+  ctx.textAlign = 'left';
+}
+
+// === MAIN LOOP ===
+let lastTime = 0;
+
+function loop(ts) {
+  const dt = Math.min((ts - lastTime) / 16.667, 3);
+  lastTime = ts;
+  GS.frameCount++;
+
+  if (GS.transitioning) {
+    drawTransition();
+    GS.transTimer -= dt;
+    if (GS.transTimer <= 0) {
+      GS.transitioning = false;
+      GS.phase = GS.nextPhase;
+      if (GS.phase === 1) Phase1.init();
+      else if (GS.phase === 2) Phase2.init();
+      else if (GS.phase === 3) Phase3.init();
+    }
+    Input.fire = false;
+    requestAnimationFrame(loop);
+    return;
+  }
+
+  switch (GS.phase) {
+    case 0:
+      drawTitle();
+      if (Input.fire) {
+        GS.score = 0; GS.lives = 3; GS.shields = 100;
+        GS.startTransition('SECTOR I\nTIE FIGHTER ASSAULT', 1);
+      }
+      break;
+    case 1:
+      Phase1.update(dt);
+      Phase1.draw();
+      break;
+    case 2:
+      Phase2.update(dt);
+      Phase2.draw();
+      break;
+    case 3:
+      Phase3.update(dt);
+      Phase3.draw();
+      break;
+    case 4:
+      drawWin();
+      if (Input.fire) { GS.phase = 0; }
+      break;
+    case 5:
+      drawGameOver();
+      if (Input.fire) { GS.phase = 0; }
+      break;
+  }
+
+  Input.fire = false;
+  requestAnimationFrame(loop);
+}
+
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
